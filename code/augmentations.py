@@ -261,7 +261,7 @@ Denormalized tensor in the same format (values ​​from 0 to 1).
         mean_t = mean_t.view(1, -1, 1, 1)
         std_t  = std_t.view(1, -1, 1, 1)
     else:
-        raise ValueError(f"Очікуваний тензор 3D або 4D, отримано {tensor.ndim}D")
+        raise ValueError(f"Expected 3D or 4D tensor, got {tensor.ndim}D")
 
     return tensor * std_t + mean_t
 
@@ -274,7 +274,7 @@ if __name__ == "__main__":
     from PIL import Image
     import numpy as np
 
-    print("=== Тест аугментацій ===")
+    print("=== Augmentations Test ===")
 
     # Create a test image
     dummy_img = Image.fromarray(np.random.randint(0, 255, (480, 640, 3), dtype=np.uint8))
@@ -287,20 +287,20 @@ if __name__ == "__main__":
     t_val   = val_tf(dummy_img)
     t_strong = strong_tf(dummy_img)
 
-    assert t_train.shape == (3, 224, 224), f"Невірна форма train: {t_train.shape}"
-    assert t_val.shape   == (3, 224, 224), f"Невірна форма val: {t_val.shape}"
-    assert t_strong.shape == (3, 224, 224), f"Невірна форма strong: {t_strong.shape}"
+    assert t_train.shape == (3, 224, 224), f"Invalid train shape: {t_train.shape}"
+    assert t_val.shape   == (3, 224, 224), f"Invalid val shape: {t_val.shape}"
+    assert t_strong.shape == (3, 224, 224), f"Invalid strong shape: {t_strong.shape}"
 
     # Check denormalization
     restored = denormalize(t_val)
-    assert restored.min() >= -0.1 and restored.max() <= 1.1, "Денормалізація: значення поза [0,1]"
+    assert restored.min() >= -0.1 and restored.max() <= 1.1, "Denormalization: values out of [0,1]"
 
     # TTA
     tta = get_tta_transforms(img_size=224, n_augmentations=4)
     assert len(tta) == 4
     for i, tf in enumerate(tta):
         out = tf(dummy_img)
-        assert out.shape == (3, 224, 224), f"TTA [{i}]: невірна форма {out.shape}"
+        assert out.shape == (3, 224, 224), f"TTA [{i}]: invalid shape {out.shape}"
 
-    print("Всі трансформації мають правильну форму (3, 224, 224)")
-    print("Тест аугментацій пройдено успішно!")
+    print("All transformations return valid shape (3, 224, 224)")
+    print("Augmentations test passed successfully!")

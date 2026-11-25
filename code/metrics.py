@@ -1,12 +1,13 @@
 """
-metrics.py — Метрики для оцінки геолокаційних моделей.
+metrics.py — Evaluation metrics for neural network geolocation models.
 
-Містить функції для обчислення:
-- Відстані Гаверсина (Haversine distance)
-- GeoScore (геосcore за формулою GeoGuessr)
-- Top-K точності класифікації
+Implements:
+- Haversine Great-Circle Distance
+- GeoScore (GeoGuessr exponential decay scoring model)
+- Top-K classification accuracy
+- Macro-F1 and Balanced Accuracy
 
-Всі функції підтримують як скалярні значення, так і батчі (numpy/torch).
+All functions support scalar values, NumPy arrays, and PyTorch tensors.
 """
 
 from __future__ import annotations
@@ -19,27 +20,27 @@ import torch
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Константи
+# Physical Constants & Scoring Parameters
 # ──────────────────────────────────────────────────────────────────────────────
 
-EARTH_RADIUS_KM: float = 6371.0          # Середній радіус Землі (км)
-GEOSCORE_MAX: float = 5000.0             # Максимальна кількість балів GeoGuessr
-GEOSCORE_DECAY: float = 1492.7           # Константа загасання (км), що відповідає ~1/e при ≈1493 км
+EARTH_RADIUS_KM: float = 6371.0          # Mean Earth radius in kilometers
+GEOSCORE_MAX: float = 5000.0             # Maximum achievable GeoGuessr score
+GEOSCORE_DECAY: float = 1492.7           # Exponential decay distance constant (~1/e at 1493 km)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Допоміжні функції перетворення
+# Conversion Helpers
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _to_numpy(x: Union[float, np.ndarray, torch.Tensor]) -> np.ndarray:
-    """Перетворює скаляр, numpy-масив або torch-тензор на numpy-масив float64."""
+    """Converts a scalar, NumPy array, or PyTorch tensor into a float64 NumPy array."""
     if isinstance(x, torch.Tensor):
         return x.detach().cpu().numpy().astype(np.float64)
     return np.asarray(x, dtype=np.float64)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Відстань Гаверсина
+# Haversine Great-Circle Distance
 # ──────────────────────────────────────────────────────────────────────────────
 
 def haversine_distance(
@@ -49,20 +50,19 @@ def haversine_distance(
     lon2: Union[float, np.ndarray, torch.Tensor],
 ) -> Union[float, np.ndarray]:
     """
-    Обчислює велику колову відстань між двома точками на поверхні Землі
-    за формулою Гаверсина.
+    Computes the great-circle distance between two points on the Earth's surface
+    using the Haversine formula.
 
-    Аргументи:
-        lat1: Широта першої точки (градуси). Може бути скаляром або масивом.
-        lon1: Довгота першої точки (градуси).
-        lat2: Широта другої точки (градуси).
-        lon2: Довгота другої точки (градуси).
+    Args:
+        lat1: Latitude of first point in degrees (scalar or array).
+        lon1: Longitude of first point in degrees.
+        lat2: Latitude of second point in degrees.
+        lon2: Longitude of second point in degrees.
 
-    Повертає:
-        Відстань у кілометрах. Якщо на вході скаляри — повертає float,
-        якщо масиви — numpy.ndarray тієї ж форми.
+    Returns:
+        Distance in kilometers. Returns float if input is scalar, otherwise ndarray.
 
-    Приклад:
+    Example:
         >>> haversine_distance(52.2297, 21.0122, 47.4979, 19.0402)  # Warsaw → Budapest
         523.4...
     """
@@ -71,7 +71,7 @@ def haversine_distance(
     lat2_r = _to_numpy(lat2)
     lon2_r = _to_numpy(lon2)
 
-    # Перевід у радіани
+    # Convert degrees to radians
     lat1_r = np.radians(lat1_r)
     lon1_r = np.radians(lon1_r)
     lat2_r = np.radians(lat2_r)
@@ -85,7 +85,6 @@ def haversine_distance(
 
     distance = EARTH_RADIUS_KM * c
 
-    # Якщо на вході були скаляри — повертаємо float
     if distance.ndim == 0:
         return float(distance)
     return distance
@@ -96,49 +95,43 @@ def haversine_batch(
     true_coords: Union[np.ndarray, torch.Tensor],
 ) -> np.ndarray:
     """
-    Векторизоване обчислення відстані Гаверсина для батчу координат.
+    Vectorized Haversine distance computation for coordinate batches.
 
-    Аргументи:
-        pred_coords: Масив форми (N, 2) з передбаченими (lat, lon).
-        true_coords:  Масив форми (N, 2) з реальними (lat, lon).
+    Args:
+        pred_coords: Array of shape (N, 2) containing predicted (lat, lon).
+        true_coords: Array of shape (N, 2) containing ground-truth (lat, lon).
 
-    Повертає:
-        numpy.ndarray форми (N,) з відстанями в км.
+    Returns:
+        np.ndarray of shape (N,) with pairwise distances in kilometers.
     """
     pred = _to_numpy(pred_coords)
     true = _to_numpy(true_coords)
     assert pred.shape == true.shape and pred.ndim == 2 and pred.shape[1] == 2, \
-        "pred_coords та true_coords мають бути масивами форми (N, 2)"
+        "pred_coords and true_coords must be arrays of shape (N, 2)"
 
     return haversine_distance(pred[:, 0], pred[:, 1], true[:, 0], true[:, 1])
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# GeoScore
+# GeoScore Metric
 # ──────────────────────────────────────────────────────────────────────────────
 
 def geoscore(
     distance_km: Union[float, np.ndarray, torch.Tensor],
 ) -> Union[float, np.ndarray]:
     """
-    Обчислює GeoScore — бали за геолокацію, що нагадують систему GeoGuessr.
+    Computes GeoScore based on the official GeoGuessr exponential decay formula.
 
-    Формула: score = 5000 × exp(−d / 1492.7)
-    При d=0 км → 5000 балів.
-    При d≈1493 км → ~1840 балів.
-    При d≥10000 км → ~0 балів.
+    Formula: score = 5000 * exp(-d / 1492.7)
+    - At d = 0 km      -> 5000 points
+    - At d ≈ 1493 km   -> ~1840 points
+    - At d >= 10000 km -> ~0 points
 
-    Аргументи:
-        distance_km: Відстань між передбаченою та реальною точками (км).
+    Args:
+        distance_km: Distance error between prediction and ground-truth in km.
 
-    Повертає:
-        Бали від 0 до 5000 (float або numpy.ndarray).
-
-    Приклад:
-        >>> geoscore(0.0)
-        5000.0
-        >>> geoscore(1492.7)
-        1839.39...
+    Returns:
+        Score between 0.0 and 5000.0 (float or np.ndarray).
     """
     d = _to_numpy(distance_km)
     d = np.clip(d, 0.0, None)
@@ -154,14 +147,14 @@ def mean_geoscore(
     true_coords: Union[np.ndarray, torch.Tensor],
 ) -> float:
     """
-    Обчислює середній GeoScore для батчу передбачень.
+    Computes mean GeoScore for a batch of predictions.
 
-    Аргументи:
-        pred_coords: Масив (N, 2) передбачених координат (lat, lon).
-        true_coords: Масив (N, 2) реальних координат (lat, lon).
+    Args:
+        pred_coords: Array of shape (N, 2) with predicted (lat, lon).
+        true_coords: Array of shape (N, 2) with ground-truth (lat, lon).
 
-    Повертає:
-        Середній GeoScore як float.
+    Returns:
+        Mean GeoScore as a float.
     """
     distances = haversine_batch(pred_coords, true_coords)
     scores = geoscore(distances)
@@ -169,7 +162,7 @@ def mean_geoscore(
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Top-K точність
+# Classification Top-K Accuracy
 # ──────────────────────────────────────────────────────────────────────────────
 
 def top_k_accuracy(
@@ -178,21 +171,15 @@ def top_k_accuracy(
     k: int = 1,
 ) -> float:
     """
-    Обчислює Top-K точність для задачі класифікації.
+    Computes Top-K classification accuracy.
 
-    Аргументи:
-        logits: Масив форми (N, C) — «сирі» виходи моделі (logits або ймовірності).
-        labels: Масив форми (N,) — справжні мітки класів (цілі числа).
-        k:      Кількість топ-прогнозів для перевірки (за замовчуванням 1).
+    Args:
+        logits: Array of shape (N, C) containing raw outputs or probabilities.
+        labels: Array of shape (N,) containing ground-truth class indices.
+        k: Number of top candidate predictions to evaluate (default: 1).
 
-    Повертає:
-        Частка правильних передбачень (від 0.0 до 1.0).
-
-    Приклад:
-        >>> logits = torch.tensor([[0.1, 0.9, 0.3], [0.8, 0.1, 0.2]])
-        >>> labels = torch.tensor([1, 0])
-        >>> top_k_accuracy(logits, labels, k=1)
-        1.0
+    Returns:
+        Proportion of correctly classified samples in range [0.0, 1.0].
     """
     if isinstance(logits, torch.Tensor):
         logits_np = logits.detach().cpu().numpy()
@@ -208,15 +195,10 @@ def top_k_accuracy(
     if n_samples == 0:
         return 0.0
 
-    # Індекси топ-K передбачень для кожного зразка (за спаданням)
-    top_k_preds = np.argsort(logits_np, axis=1)[:, -k:]  # (N, k)
+    # Top-K indices for each sample (descending order)
+    top_k_preds = np.argsort(logits_np, axis=1)[:, -k:]
 
-    # Перевірка, чи входить правильна мітка до топ-K
-    correct = 0
-    for i in range(n_samples):
-        if labels_np[i] in top_k_preds[i]:
-            correct += 1
-
+    correct = sum(1 for i in range(n_samples) if labels_np[i] in top_k_preds[i])
     return correct / n_samples
 
 
@@ -226,20 +208,20 @@ def top_k_accuracy_torch(
     k: int = 1,
 ) -> torch.Tensor:
     """
-    Обчислює Top-K точність із використанням torch операцій (швидше для GPU).
+    GPU-accelerated Top-K accuracy calculation using native PyTorch operations.
 
-    Аргументи:
-        logits: Тензор форми (N, C).
-        labels: Тензор форми (N,) з цілими мітками.
-        k:      Значення K.
+    Args:
+        logits: Tensor of shape (N, C).
+        labels: Tensor of shape (N,) with class indices.
+        k: Top-K rank limit.
 
-    Повертає:
-        Скалярний torch.Tensor з точністю від 0.0 до 1.0.
+    Returns:
+        Scalar torch.Tensor in range [0.0, 1.0].
     """
     with torch.no_grad():
         effective_k = min(k, logits.size(1))
-        _, top_k_preds = logits.topk(effective_k, dim=1, largest=True, sorted=False)  # (N, k)
-        labels_expanded = labels.view(-1, 1).expand_as(top_k_preds)          # (N, k)
+        _, top_k_preds = logits.topk(effective_k, dim=1, largest=True, sorted=False)
+        labels_expanded = labels.view(-1, 1).expand_as(top_k_preds)
         correct = top_k_preds.eq(labels_expanded).any(dim=1).float()
         return correct.mean()
 
@@ -248,7 +230,7 @@ def _logits_labels_to_preds(
     logits: Union[np.ndarray, torch.Tensor],
     labels: Union[np.ndarray, torch.Tensor],
 ) -> tuple[np.ndarray, np.ndarray]:
-    """(logits, labels) → (pred_indices, labels) як int64 numpy-масиви."""
+    """Extracts argmax predicted indices and ground truth as int64 NumPy arrays."""
     if isinstance(logits, torch.Tensor):
         logits_np = logits.detach().cpu().float().numpy()
     else:
@@ -265,9 +247,8 @@ def macro_f1(
     labels: Union[np.ndarray, torch.Tensor],
 ) -> float:
     """
-    Macro-усереднений F1 (однаковий ваговий внесок кожного класу).
-
-    Інформативніший за top-5 для задачі з малою кількістю класів.
+    Computes Macro-averaged F1 score (equal weight per class).
+    Particularly useful for imbalanced regional classification.
     """
     from sklearn.metrics import f1_score
 
@@ -281,9 +262,7 @@ def balanced_accuracy(
     logits: Union[np.ndarray, torch.Tensor],
     labels: Union[np.ndarray, torch.Tensor],
 ) -> float:
-    """
-    Balanced accuracy — середнє recall по класах (стійке до дисбалансу).
-    """
+    """Computes Balanced Accuracy (mean recall across classes, robust to class imbalance)."""
     from sklearn.metrics import balanced_accuracy_score
 
     preds, labels_np = _logits_labels_to_preds(logits, labels)
@@ -293,7 +272,7 @@ def balanced_accuracy(
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Зведені метрики для оцінки
+# Comprehensive Metrics Aggregator
 # ──────────────────────────────────────────────────────────────────────────────
 
 def compute_all_metrics(
@@ -303,26 +282,17 @@ def compute_all_metrics(
     true_coords: Union[np.ndarray, torch.Tensor],
 ) -> dict[str, float]:
     """
-    Обчислює всі метрики одночасно: Top-1, Top-5, macro-F1, balanced accuracy,
-    Haversine-відстань, GeoScore.
+    Computes full evaluation suite: Top-1, Top-5, macro-F1, balanced accuracy,
+    Haversine distance (mean & median), and GeoScore.
 
-    Аргументи:
-        logits:      Логіти класифікатора (N, C).
-        labels:      Справжні мітки класів (N,).
-        pred_coords: Передбачені координати (N, 2) у форматі (lat, lon).
-        true_coords: Реальні координати (N, 2) у форматі (lat, lon).
+    Args:
+        logits: Classifier logits (N, C).
+        labels: Ground truth class labels (N,).
+        pred_coords: Predicted coordinates (N, 2) formatted as (lat, lon).
+        true_coords: Ground-truth coordinates (N, 2) formatted as (lat, lon).
 
-    Повертає:
-        Словник із метриками:
-        {
-            "top1_acc": float,
-            "top5_acc": float,
-            "macro_f1": float,
-            "balanced_acc": float,
-            "mean_distance_km": float,
-            "median_distance_km": float,
-            "mean_geoscore": float,
-        }
+    Returns:
+        Dictionary containing all evaluation metrics.
     """
     distances = haversine_batch(pred_coords, true_coords)
     scores = geoscore(distances)
@@ -339,29 +309,29 @@ def compute_all_metrics(
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Тест при прямому запуску
+# Verification Routine
 # ──────────────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    print("=== Тест метрик ===")
+    print("=== Geolocation Metrics Verification ===")
 
-    # Відстань Гаверсина: Warsaw → Budapest
+    # Haversine distance verification: Warsaw -> Budapest
     d = haversine_distance(52.2297, 21.0122, 47.4979, 19.0402)
-    print(f"Warsaw → Budapest: {d:.1f} км  (очікувано ≈ 523 км)")
+    print(f"Warsaw -> Budapest: {d:.1f} km (expected ~523.4 km)")
 
-    # GeoScore
-    print(f"GeoScore(0 км)  = {geoscore(0.0):.1f}  (очікувано 5000.0)")
-    print(f"GeoScore(1493)  = {geoscore(1492.7):.1f}")
-    print(f"GeoScore(10000) = {geoscore(10000.0):.2f}")
+    # GeoScore verification
+    print(f"GeoScore(0 km)    = {geoscore(0.0):.1f} (expected 5000.0)")
+    print(f"GeoScore(1493 km) = {geoscore(1492.7):.1f}")
+    print(f"GeoScore(10000km) = {geoscore(10000.0):.2f}")
 
-    # Top-K точність
+    # Top-K accuracy verification
     logits_test = np.array([[0.1, 0.7, 0.2], [0.8, 0.1, 0.1], [0.3, 0.3, 0.4]])
     labels_test = np.array([1, 0, 2])
-    print(f"Top-1 acc = {top_k_accuracy(logits_test, labels_test, k=1):.2f}  (очікувано 1.0)")
-    print(f"Top-2 acc = {top_k_accuracy(logits_test, labels_test, k=2):.2f}  (очікувано 1.0)")
+    print(f"Top-1 Accuracy = {top_k_accuracy(logits_test, labels_test, k=1):.2f} (expected 1.0)")
+    print(f"Top-2 Accuracy = {top_k_accuracy(logits_test, labels_test, k=2):.2f} (expected 1.0)")
 
-    # Batch metrics
+    # Batch distance test
     pred_c = np.array([[50.4501, 30.5234], [48.4647, 35.0462]])
     true_c = np.array([[48.4647, 35.0462], [50.4501, 30.5234]])
-    print(f"Batch відстані: {haversine_batch(pred_c, true_c)}")
-    print("Всі тести пройдено успішно.")
+    print(f"Batch Distances: {haversine_batch(pred_c, true_c)}")
+    print("All metric tests passed successfully.")

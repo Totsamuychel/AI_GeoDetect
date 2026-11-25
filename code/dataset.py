@@ -1,15 +1,15 @@
 """
-dataset.py — DataLoader для датасетів OSV-5M та Mapillary.
+dataset.py — PyTorch DataLoader and Dataset implementations for OSV-5M and Mapillary.
 
-GeoDataset зчитує CSV-маніфест з полями:
+GeoDataset reads a CSV manifest containing:
     image_id, filepath, lat, lon, country, region, city, source,
     capture_date, quality_score
 
-Реалізує:
-- Географічно стратифіковане розбиття через H3-гексагони або k-means
-  для запобігання витоку даних (просторова автокореляція)
-- Фільтрацію за країною/містом та порогом якості
-- Повертає тензор зображення + індекс міста + GPS-координати
+Features:
+- Geographically stratified spatial splitting using Uber H3 hexagonal cells or k-means
+  to prevent data leakage (spatial autocorrelation) between train/val/test splits.
+- Multi-criteria filtering by country, target city, and quality threshold.
+- Returns (image_tensor, city_class_index, (lat, lon)) tuple per sample.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Допоміжні функції розбиття
+# Spatial Split Helpers
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _split_by_h3(
@@ -40,41 +40,41 @@ def _split_by_h3(
     seed: int = 42,
 ) -> tuple[pd.Index, pd.Index, pd.Index]:
     """
-    Стратифіковане розбиття за H3-гексагонами для запобігання просторовому витоку.
+    Stratified spatial splitting using H3 hexagonal cells to prevent spatial data leakage.
 
-    Кожен гексагон цілком потрапляє або в train, або у val, або в test.
-    Це запобігає ситуації, коли схожі сцени з одного місця є і в train, і в test.
+    Each hexagon cell is assigned entirely to either train, val, or test split.
+    This guarantees that visually similar scenes from adjacent coordinates do not cross splits.
 
-    Аргументи:
-        df:            DataFrame із колонками 'lat', 'lon'.
-        train_frac:    Частка навчальних даних.
-        val_frac:      Частка валідаційних даних.
-        h3_resolution: Роздільна здатність H3 (4 ≈ 86 км², 5 ≈ 26 км²).
-        seed:          Seed для відтворюваності.
+    Args:
+        df: DataFrame containing 'lat' and 'lon' columns.
+        train_frac: Proportion of training data.
+        val_frac: Proportion of validation data.
+        h3_resolution: H3 resolution index (4 ≈ 86 km², 5 ≈ 26 km²).
+        seed: Random seed for deterministic reproducibility.
 
-    Повертає:
-        Кортеж (train_idx, val_idx, test_idx) — pandas.Index.
+    Returns:
+        Tuple of (train_idx, val_idx, test_idx) as pandas.Index.
     """
     try:
         import h3
     except ImportError:
         logger.warning(
-            "h3-py не встановлено (pip install h3), використовується k-means розбиття"
+            "h3-py is not installed (pip install h3). Falling back to k-means spatial clustering."
         )
         return _split_by_kmeans(df, train_frac=train_frac, val_frac=val_frac, seed=seed)
 
-    # API h3 >= 4.0 використовує latlng_to_cell(); старий h3 < 4.0 має geo_to_h3().
+    # API compatibility: h3 >= 4.0 uses latlng_to_cell(); h3 < 4.0 uses geo_to_h3().
     if hasattr(h3, "latlng_to_cell"):
         _latlng_to_cell = h3.latlng_to_cell  # type: ignore[attr-defined]
     elif hasattr(h3, "geo_to_h3"):
         _latlng_to_cell = h3.geo_to_h3  # type: ignore[attr-defined]
     else:
-        logger.warning("Бібліотека h3 не підтримує очікуваний API, fallback до k-means")
+        logger.warning("h3 library missing expected API method. Falling back to k-means.")
         return _split_by_kmeans(df, train_frac=train_frac, val_frac=val_frac, seed=seed)
 
     rng = np.random.default_rng(seed)
 
-    # Призначаємо кожному зображенню H3-гексагон
+    # Assign each sample to an H3 hexagonal cell
     df = df.copy()
     df["h3_cell"] = df.apply(
         lambda row: _latlng_to_cell(row["lat"], row["lon"], h3_resolution), axis=1
@@ -96,7 +96,7 @@ def _split_by_h3(
     test_idx  = df[df["h3_cell"].isin(test_cells)].index
 
     logger.info(
-        f"H3 розбиття (res={h3_resolution}): "
+        f"H3 Spatial Split (res={h3_resolution}): "
         f"train={len(train_idx)}, val={len(val_idx)}, test={len(test_idx)}"
     )
     return train_idx, val_idx, test_idx
@@ -110,19 +110,19 @@ def _split_by_kmeans(
     seed: int = 42,
 ) -> tuple[pd.Index, pd.Index, pd.Index]:
     """
-    Стратифіковане розбиття за k-means кластерами координат.
+    Stratified coordinate clustering via MiniBatchKMeans.
 
-    Альтернатива H3 для середовищ без бібліотеки h3.
+    Alternative spatial partition for environments without the h3 package.
 
-    Аргументи:
-        df:         DataFrame із колонками 'lat', 'lon'.
-        train_frac: Частка навчальних даних.
-        val_frac:   Частка валідаційних даних.
-        n_clusters: Кількість кластерів k-means.
-        seed:       Seed для відтворюваності.
+    Args:
+        df: DataFrame containing 'lat' and 'lon' columns.
+        train_frac: Proportion of training data.
+        val_frac: Proportion of validation data.
+        n_clusters: Number of geometric coordinate clusters.
+        seed: Random seed for reproducibility.
 
-    Повертає:
-        Кортеж (train_idx, val_idx, test_idx).
+    Returns:
+        Tuple of (train_idx, val_idx, test_idx).
     """
     from sklearn.cluster import MiniBatchKMeans
 
@@ -152,33 +152,28 @@ def _split_by_kmeans(
     test_idx  = df.index[test_mask]
 
     logger.info(
-        f"K-means розбиття (k={n_clusters}): "
+        f"K-Means Spatial Split (k={n_clusters}): "
         f"train={len(train_idx)}, val={len(val_idx)}, test={len(test_idx)}"
     )
     return train_idx, val_idx, test_idx
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Основний клас датасету
+# Core Dataset Class
 # ──────────────────────────────────────────────────────────────────────────────
 
 class GeoDataset(Dataset):
     """
-    Dataset для вуличних зображень із географічними мітками.
+    PyTorch Dataset for street photography paired with geographic metadata.
 
-    Зчитує CSV-маніфест та завантажує зображення з диску.
-    Повертає (image_tensor, city_index, (lat, lon)) для кожного елементу.
+    Loads images from disk using manifest entries and returns:
+    (image_tensor, city_class_index, (lat, lon)) per sample.
 
-    Атрибути:
-        df:          Відфільтрований та оброблений DataFrame.
-        class_names: Список назв міст (упорядкований за алфавітом).
-        num_classes: Кількість класів (міст).
-        transform:   Функція трансформації зображень.
-
-    Приклад:
-        >>> dataset = GeoDataset("data/manifest.csv", countries=["PL", "CZ", "HU"])
-        >>> img, city_idx, (lat, lon) = dataset[0]
-        >>> print(img.shape, city_idx, lat, lon)
+    Attributes:
+        df: Processed and filtered DataFrame.
+        class_names: Sorted list of unique city target names.
+        num_classes: Number of discrete city classes.
+        transform: Image transform pipeline.
     """
 
     REQUIRED_COLUMNS = {"image_id", "filepath", "lat", "lon"}
@@ -200,16 +195,16 @@ class GeoDataset(Dataset):
         fallback_on_error: bool = True,
     ) -> None:
         """
-        Аргументи:
-            manifest_path:    Шлях до CSV-маніфесту.
-            transform:        torchvision transform для зображень.
-            countries:        Список кодів країн для фільтрації (наприклад, ['UA']).
-            cities:           Список назв міст для фільтрації.
-            quality_threshold: Мінімальний поріг якості (quality_score >= threshold).
-            image_root:       Корінь шляхів до зображень (якщо filepath відносний).
-            subset_indices:   Вибірка рядків DataFrame (для train/val/test split).
-            cache_images:     Якщо True, кешує зображення в RAM.
-            fallback_on_error: Якщо True, повертає чорне зображення при помилці.
+        Args:
+            manifest_path: Path to CSV manifest.
+            transform: torchvision image transformations.
+            countries: Country code filter list (e.g. ['UA', 'PL']).
+            cities: City name filter list.
+            quality_threshold: Minimum quality score cutoff.
+            image_root: Base image directory if filepaths are relative.
+            subset_indices: Subset index slice (for train/val/test splits).
+            cache_images: Whether to keep decoded images in RAM.
+            fallback_on_error: Fall back to black dummy image if file corrupted.
         """
         self.manifest_path = Path(manifest_path)
         self.transform = transform
@@ -218,15 +213,15 @@ class GeoDataset(Dataset):
         self.fallback_on_error = fallback_on_error
         self._cache: dict[int, torch.Tensor] = {}
 
-        # Завантаження маніфесту
+        # Load manifest DataFrame
         self.df = self._load_manifest(manifest_path)
 
-        # Заповнення відсутніх колонок
+        # Ensure optional columns exist
         for col in self.OPTIONAL_COLUMNS:
             if col not in self.df.columns:
                 self.df[col] = None
 
-        # Фільтрація
+        # Apply dataset filters
         self.df = self._apply_filters(
             self.df,
             countries=countries,
@@ -234,7 +229,7 @@ class GeoDataset(Dataset):
             quality_threshold=quality_threshold,
         )
 
-        # Вибірка підмножини (приймаємо як pd.Index, так і list/array)
+        # Slice subset indices
         if subset_indices is not None:
             subset_indices = pd.Index(subset_indices)
             valid_indices = subset_indices[subset_indices.isin(self.df.index)]
@@ -242,20 +237,20 @@ class GeoDataset(Dataset):
 
         self.df = self.df.reset_index(drop=True)
 
-        # Побудова словника міст → індекс
+        # Build discrete city class mapping
         self._build_class_mapping()
 
         logger.info(
-            f"GeoDataset: {len(self.df)} зображень, "
-            f"{self.num_classes} класів (міст)"
+            f"GeoDataset initialized: {len(self.df)} samples across "
+            f"{self.num_classes} city classes"
         )
 
     # ──────────────────────────────────────────────────────────────────────
-    # Внутрішні методи
+    # Internal Methods
     # ──────────────────────────────────────────────────────────────────────
 
     def _load_manifest(self, path: Union[str, Path]) -> pd.DataFrame:
-        """Завантажує та валідує CSV-маніфест."""
+        """Loads and validates CSV manifest."""
         path = Path(path)
         if not path.exists():
             raise FileNotFoundError(f"Маніфест не знайдено: {path}")
