@@ -84,6 +84,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send_file(STATIC_DIR / "index.html")
             return
 
+        if path == "/api/health":
+            self._send_json({"status": "ok"})
+            return
+
         if path == "/api/models":
             try:
                 self._send_json({"models": get_registry().available()})
